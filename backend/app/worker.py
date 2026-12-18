@@ -12,11 +12,14 @@ from app.messaging import publish_event
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("qazaqtrip.worker")
+MAX_EVENT_RETRIES = 3
+RETRY_TTL_MS = 5000
 
 
 def setup(topology_channel):
     topology_channel.exchange_declare(exchange="qazaqtrip.events", exchange_type="topic", durable=True)
     topology_channel.exchange_declare(exchange="qazaqtrip.dlx", exchange_type="topic", durable=True)
+    topology_channel.exchange_declare(exchange="qazaqtrip.retry", exchange_type="topic", durable=True)
     topology_channel.queue_declare(queue="notifications.queue", durable=True, arguments={
         "x-dead-letter-exchange": "qazaqtrip.dlx",
     })
@@ -27,6 +30,18 @@ def setup(topology_channel):
     topology_channel.queue_declare(queue="qazaqtrip.notifications.dlq", durable=True)
     topology_channel.queue_bind(exchange="qazaqtrip.dlx", queue="qazaqtrip.notifications.dlq",
                                 routing_key="#")
+    topology_channel.queue_declare(
+        queue="notifications.retry.5s",
+        durable=True,
+        arguments={
+            "x-message-ttl": RETRY_TTL_MS,
+            "x-dead-letter-exchange": "qazaqtrip.events",
+        },
+    )
+    topology_channel.queue_bind(exchange="qazaqtrip.retry", queue="notifications.retry.5s",
+                                routing_key="booking.*")
+    topology_channel.queue_bind(exchange="qazaqtrip.retry", queue="notifications.retry.5s",
+                                routing_key="payment.*")
 
 
 def publish_outbox():
@@ -47,6 +62,7 @@ def consume():
     channel = connection.channel()
     setup(channel)
     channel.basic_qos(prefetch_count=10)
+    channel.confirm_delivery()
 
     def callback(ch, method, properties, body):
         db = SessionLocal()
@@ -73,7 +89,27 @@ def consume():
         except Exception as exc:
             db.rollback()
             logger.exception("Notification processing failed: %s", exc)
-            ch.basic_nack(delivery_tag=method.delivery_tag, requeue=False)
+            retry_count = (properties.headers or {}).get("x-retry-count", 0)
+            if retry_count < MAX_EVENT_RETRIES:
+                try:
+                    headers = dict(properties.headers or {})
+                    headers["x-retry-count"] = retry_count + 1
+                    ch.basic_publish(
+                        exchange="qazaqtrip.retry",
+                        routing_key=method.routing_key,
+                        body=body,
+                        properties=pika.BasicProperties(
+                            delivery_mode=2,
+                            content_type="application/json",
+                            headers=headers,
+                        ),
+                        mandatory=True,
+                    )
+                    ch.basic_ack(delivery_tag=method.delivery_tag)
+                except pika.exceptions.AMQPError:
+                    ch.basic_nack(delivery_tag=method.delivery_tag, requeue=True)
+            else:
+                ch.basic_nack(delivery_tag=method.delivery_tag, requeue=False)
         finally:
             db.close()
 

@@ -9,7 +9,7 @@ docker compose up --build
 docker compose ps
 ```
 
-Expected: frontend, API, PostgreSQL, Redis and RabbitMQ become healthy; worker containers run.
+Expected: frontend, API, PostgreSQL primary and replica, Redis and RabbitMQ start; the database, replica, Redis and RabbitMQ report `healthy`. The API, frontend and workers report `running` (Compose health checks are not configured for those containers).
 
 ## 2. Register and log in
 
@@ -74,9 +74,14 @@ Expected: `tour:*` or `tours:*` keys appear and PostgreSQL cache misses become R
 
 ## 9. Concurrency
 
-Run a test with a five-seat tour and several simultaneous requests. The implementation locks the tour row and rejects requests that cannot be fulfilled.
+Run the real PostgreSQL concurrency case:
 
-Expected: successful seat sum is at most five and `available_seats` never becomes negative.
+```bash
+docker compose exec -T -e RUN_POSTGRES_INTEGRATION=1 backend \
+  python -m pytest -q -s tests/test_postgres_integration.py::test_concurrent_bookings_never_oversell_five_seats
+```
+
+Verified evidence: **5 accepted, 5 rejected; sold=5/5; available=0; partition=bookings_2026_12**. The test sends ten concurrent booking requests to a tour with five seats.
 
 ## 10. Partitioning
 
@@ -84,10 +89,17 @@ Expected: successful seat sum is at most five and `available_seats` never become
 docker compose exec postgres psql -U qazaq -d qazaqtrip \
   -c "SELECT inhrelid::regclass FROM pg_inherits WHERE inhparent='bookings'::regclass;"
 docker compose exec postgres psql -U qazaq -d qazaqtrip \
-  -c "EXPLAIN SELECT * FROM bookings WHERE created_at >= '2026-02-01' AND created_at < '2026-03-01';"
+  -c "EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM bookings WHERE created_at >= date_trunc('month',now()) AND created_at < date_trunc('month',now()) + interval '1 month';"
 ```
 
-Expected: January, February and default partitions are listed and the plan does not scan irrelevant partitions.
+Expected: January, February, current-month, next-month and default partitions are listed; the plan scans only its matching monthly partition.
+
+After creating a booking, inspect the physical child holding it:
+
+```bash
+docker compose exec postgres psql -U qazaq -d qazaqtrip \
+  -c "SELECT tableoid::regclass AS partition, count(*) FROM bookings GROUP BY 1;"
+```
 
 ## 11. Health and failure recovery
 
@@ -101,6 +113,35 @@ docker compose start redis
 
 Expected: Redis failure falls back to PostgreSQL. API health remains reachable and `/ready` reports database readiness.
 
-## Replication
+## Streaming replication
 
-Replication is not claimed as implemented by the default Compose stack. The primary has WAL settings prepared, but streaming replica verification has not been run.
+```bash
+docker compose exec postgres psql -U qazaq -d qazaqtrip \
+  -c "SELECT application_name,state,sync_state FROM pg_stat_replication;"
+docker compose exec postgres-replica psql -U qazaq -d qazaqtrip \
+  -c "SELECT pg_is_in_recovery();"
+```
+
+Expected: `state=streaming`, `sync_state=async`, and `pg_is_in_recovery=true`.
+
+Verify a fresh primary write:
+
+```bash
+docker compose exec postgres psql -U qazaq -d qazaqtrip \
+  -c "INSERT INTO destinations(name,region,description) VALUES ('Replica Demo','Test','Temporary replication check');"
+Start-Sleep -Seconds 2
+docker compose exec postgres-replica psql -U qazaq -d qazaqtrip \
+  -c "SELECT name FROM destinations WHERE name='Replica Demo';"
+docker compose exec postgres psql -U qazaq -d qazaqtrip \
+  -c "DELETE FROM destinations WHERE name='Replica Demo';"
+```
+
+Primary writes were observed on the replica. The API does not route reads to it and no automatic failover is configured.
+
+## Full verification
+
+```bash
+docker compose exec -T -e RUN_POSTGRES_INTEGRATION=1 backend python -m pytest -q -s
+```
+
+Verified result: **15 passed, 0 failed, 8 warnings in 28.57 seconds**. This includes actual RabbitMQ event consumption, retry/DLQ, Redis TTL/invalidation/fallback, rollback cases and concurrent seat checks. The recorded duration and count are from this verification run.

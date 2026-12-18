@@ -6,16 +6,46 @@ services:
       POSTGRES_USER: qazaq
       POSTGRES_PASSWORD: qazaq
       POSTGRES_HOST_AUTH_METHOD: trust
-    command: ["postgres", "-c", "wal_level=replica", "-c", "max_wal_senders=10", "-c", "max_replication_slots=10"]
     ports:
       - "5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
+      - ./postgres/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
+      - ./postgres/init:/docker-entrypoint-initdb.d:ro
+    command: ["postgres", "-c", "wal_level=replica", "-c", "max_wal_senders=10", "-c", "max_replication_slots=10", "-c", "hba_file=/etc/postgresql/pg_hba.conf"]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U qazaq -d qazaqtrip"]
       interval: 5s
       timeout: 5s
       retries: 20
+
+  postgres-replica:
+    image: postgres:16
+    entrypoint: ["bash", "-ec"]
+    command:
+      - |
+        until pg_isready -h postgres -U replicator -d postgres; do sleep 2; done
+        if [ ! -s "$$PGDATA/PG_VERSION" ]; then
+          install -d -o postgres -g postgres "$$PGDATA"
+          gosu postgres pg_basebackup -h postgres -p 5432 -U replicator -D "$$PGDATA" -Fp -Xs -P -R
+        fi
+        exec docker-entrypoint.sh postgres -c hot_standby=on -c hba_file=/etc/postgresql/pg_hba.conf
+    environment:
+      PGDATA: /var/lib/postgresql/data/pgdata
+    ports:
+      - "5433:5432"
+    volumes:
+      - postgres_replica_data:/var/lib/postgresql/data
+      - ./postgres/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U qazaq -d qazaqtrip"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    restart: unless-stopped
 
   redis:
     image: redis:7-alpine
@@ -101,5 +131,6 @@ services:
 
 volumes:
   postgres_data:
+  postgres_replica_data:
   redis_data:
   rabbitmq_data:

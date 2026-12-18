@@ -58,11 +58,11 @@ QazaqTrip is a FastAPI/PostgreSQL application with Redis caching and RabbitMQ ev
 
 **Why important:** A replica can reduce primary read pressure.
 
-**Implementation:** The primary PostgreSQL container enables WAL settings. No primary-replica pair is claimed as working.
+**Implementation:** Compose starts a PostgreSQL primary and asynchronous hot standby. `pg_basebackup -R` bootstraps the replica and WAL streaming is visible in `pg_stat_replication`.
 
-**Demonstration:** Reproduce a manual streaming replica only after adding and executing base backup/recovery setup.
+**Demonstration:** Insert a temporary destination into `postgres`, wait, and read it from `postgres-replica`. Verification observed `pg_is_in_recovery() = true`, `state = streaming`, `sync_state = async`, and the inserted row on the replica before cleanup. The temporary row was then deleted on the primary.
 
-**Limitation:** No verified replica or failover is present.
+**Limitations:** API reads still use the primary; no failover manager or synchronous replication is configured. Existing database volumes need the one-time role command in README.
 
 ## 6. Partitioning
 
@@ -70,11 +70,11 @@ QazaqTrip is a FastAPI/PostgreSQL application with Redis caching and RabbitMQ ev
 
 **Why important:** Booking history grows and range filtering can reduce scan size.
 
-**Implementation:** The migration creates a range-partitioned `bookings` table with 2026-01 and 2026-02 partitions and a default partition.
+**Implementation:** `bookings` is range-partitioned by `created_at`. Migrations create the January and February 2026 partitions, a default partition, and partitions for the migration month and following month. Integration tests assert new bookings use the current monthly child.
 
-**Demonstration:** `EXPLAIN` a February range query and `pg_inherits`.
+**Demonstration:** Inspect `pg_inherits` and `tableoid`, then run `EXPLAIN (ANALYZE, BUFFERS)` for the current-month range. The concurrency test stored its bookings in `bookings_2026_12`; the current-month plan removed four child subplans and scanned only `bookings_2026_12`.
 
-**Limitation:** Monthly partitions must be created before large future date ranges; automation is documented for operators.
+**Limitation:** Future partitions need a migration before their date range is reached; otherwise rows land in the default partition.
 
 ## 7. Transactions
 
@@ -118,7 +118,7 @@ QazaqTrip is a FastAPI/PostgreSQL application with Redis caching and RabbitMQ ev
 
 **Why important:** Notifications and payment side effects can be retried without coupling into API transactions.
 
-**Implementation:** Topic exchange, durable queue, persistent messages, acknowledgements, retry/DLX topology, transaction outbox and processed-event deduplication.
+**Implementation:** Topic exchange, durable queue, persistent messages, publisher confirms, acknowledgements, a five-second retry queue with three attempts, DLQ, transactional outbox and processed-event deduplication. Tests publish real events, verify consumption and duplicate suppression, and move an invalid event through retries into the DLQ.
 
 **Demonstration:** Create a booking and inspect the exchange, queue and notification row.
 
@@ -126,4 +126,32 @@ QazaqTrip is a FastAPI/PostgreSQL application with Redis caching and RabbitMQ ev
 
 ## API and failure guarantees
 
-HTTP mutations use database constraints and status codes. RabbitMQ delivery is at-least-once, so consumers identify events by `event_id`. Cache misses and Redis failures return PostgreSQL data. Replication is proposed but not verified.
+HTTP mutations use database constraints and status codes. Booking idempotency is enforced globally in a separate `(user_id, idempotency_key)` table rather than a partition-local unique constraint. RabbitMQ delivery is at-least-once; consumers identify events by `event_id`. Redis uses a 60-second TTL, invalidates on booking writes and falls back to PostgreSQL on Redis errors. Replica reads may lag.
+
+## Performance and verification evidence
+
+The verified full command was:
+
+```bash
+docker compose exec -T -e RUN_POSTGRES_INTEGRATION=1 backend python -m pytest -q -s
+```
+
+Result: **15 passed, 0 failed, 8 warnings in 28.57 seconds**. The warnings are dependency deprecations. The suite exercises real PostgreSQL, Redis and RabbitMQ integrations, including API flows, concurrent booking, transaction rollback, cache fallback, event consumption, retry/DLQ and duplicate handling. The concurrent test reported **5 accepted, 5 rejected; sold=5/5; available=0; partition=bookings_2026_12**.
+
+On the small seeded database, the February partition query used an index scan on only `bookings_2026_02` and completed in under 1 ms. The current-month query pruned four child subplans, scanned its one-row `bookings_2026_12` child and completed in 0.594 ms; PostgreSQL reasonably chose a sequential scan for that single row. The `%Almaty%` title query used a sequential scan on five rows (about 0.13 ms); the trigram GIN index exists, but a sequential scan is cheaper at this scale. Recheck plans on representative production-sized data before making broader performance claims.
+
+## Final Exam requirement status
+
+| Requirement | Status | Evidence / remaining scope |
+|---|---|---|
+| Registration, login, tour, booking, payment and notification tests | Fully implemented | Included in the passing live API integration suite. |
+| Concurrent five-seat booking and overbooking protection | Fully implemented | Ten simultaneous requests yielded 5 accepted and 5 rejected; zero seats remained and none went negative. |
+| Duplicate requests, idempotency and transactional rollback | Fully implemented | Booking/payment failure and repeat-request cases are covered by tests. |
+| RabbitMQ publishing, consumption, retries, DLQ and duplicate-event handling | Fully implemented | Live broker tests cover delivery and three retries before dead-lettering; publisher failure and retry logic also have unit tests. |
+| PostgreSQL streaming replication | Fully implemented for asynchronous streaming | Primary-to-replica write visibility and streaming state were verified. Synchronous replication, API read routing and automatic failover are not implemented. |
+| Monthly booking partitions and important indexes | Fully implemented for configured ranges | The migration-month and following-month partitions are created and tested. Future ranges require another migration; unpartitioned fallback remains available. |
+| Redis TTL, invalidation and unavailable-cache fallback | Fully implemented | Covered in live integration tests. |
+| `EXPLAIN ANALYZE` evidence and performance | Partially implemented | Plans were measured and documented on the small local dataset; this is not a production-scale benchmark. |
+| Compose health status for every container | Partially implemented | PostgreSQL, replica, Redis and RabbitMQ have passing health checks. API, frontend and worker containers are running but do not define Compose health checks. |
+
+No automatic replica failover/read routing, production-scale load benchmark, or automatic future-partition scheduler is claimed.

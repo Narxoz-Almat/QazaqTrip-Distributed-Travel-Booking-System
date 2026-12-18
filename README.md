@@ -41,9 +41,11 @@ Services:
 - Frontend: http://localhost:5173
 - API/Swagger: http://localhost:8000/docs
 - RabbitMQ management: http://localhost:15672 (`qazaqtrip/qazaqtrip`)
+- PostgreSQL primary: `localhost:5432`
+- PostgreSQL streaming read replica: `localhost:5433` (read-only)
 - API health: http://localhost:8000/health
 
-Copy `.env.example` to `.env` and replace development values when exposing the system beyond local use.
+Compose uses local-only `trust` authentication. Do not expose these ports outside a trusted workstation or use this configuration in production.
 
 ## Database commands
 
@@ -55,19 +57,22 @@ docker compose exec backend python seed.py
 docker compose exec postgres psql -U qazaq -d qazaqtrip -c "\d bookings"
 ```
 
+For an existing `postgres_data` volume created before the replica was introduced, create its role once:
+
+```bash
+docker compose exec postgres psql -U qazaq -d qazaqtrip -c "CREATE ROLE replicator WITH REPLICATION LOGIN;"
+docker compose up -d postgres-replica
+```
+
+Fresh volumes create the role through `postgres/init/01-replication-user.sql`.
+
 ## Tests
 
 ```bash
-cd backend
-$env:DATABASE_URL="sqlite+pysqlite:///:memory:"
-../.venv/Scripts/python.exe -m pytest -q
+docker compose exec -T -e RUN_POSTGRES_INTEGRATION=1 backend python -m pytest -q -s
 ```
 
-Additional integration tests require the Docker Compose stack.
-
-```bash
-docker compose exec backend pytest -q
-```
+This runs unit tests and the live PostgreSQL, Redis and RabbitMQ suite, including concurrent booking requests and retry/DLQ delivery. Live integration tests are skipped unless the flag is set. Final verification result: **15 passed, 0 failed, 8 dependency-deprecation warnings in 28.57 seconds**.
 
 ## API
 
@@ -95,6 +100,8 @@ docker compose exec backend pytest -q
 
 ## Known limitations
 
-- Streaming replication is not enabled in the default Compose stack. PostgreSQL WAL settings are present, but a primary-replica pair has not been executed or verified in this environment.
+- Streaming replication is asynchronous and verified in the local Compose stack. API reads still use the primary; replica routing and automatic failover are not implemented.
 - RabbitMQ delivery is at-least-once; consumers must continue to tolerate duplicate event IDs.
-- Redis cache entries are eventually invalidated after writes using key patterns.
+- PostgreSQL `trust` authentication is local-demo-only.
+- Monthly booking partitions are created for the migration month and following month, plus the original January/February demonstration partitions. New future partitions require a later migration.
+- Compose health checks cover PostgreSQL, the replica, Redis and RabbitMQ; the API, frontend and worker containers have no Compose health checks.

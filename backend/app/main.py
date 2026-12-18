@@ -1,19 +1,20 @@
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal
 import json
 import logging
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, status
+from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.cache import cache_delete, cache_get, cache_set
-from app.database import engine, get_db
+from app.database import get_db
 from app.events import make_event
 from app.messaging import publish_event
 from app.models import (
-    Base, Booking, BookingStatus, Destination, Notification, Outbox,
+    Booking, BookingIdempotency, BookingStatus, Destination, Notification, Outbox,
     Payment, PaymentStatus, Tour, User,
 )
 from app.schemas import (
@@ -33,6 +34,13 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+def _find_idempotent_booking(db: Session, user_id: int, idempotency_key: str):
+    reservation = db.get(BookingIdempotency, (user_id, idempotency_key))
+    if reservation is None:
+        return None
+    return db.get(Booking, reservation.booking_id)
 
 
 @app.get("/health")
@@ -81,8 +89,8 @@ def tours(
     region: str | None = None,
     min_price: Decimal | None = None,
     max_price: Decimal | None = None,
-    start_date: str | None = None,
-    end_date: str | None = None,
+    start_date: date | None = None,
+    end_date: date | None = None,
     page: int = Query(1, ge=1),
     size: int = Query(20, ge=1, le=100),
     db: Session = Depends(get_db),
@@ -158,9 +166,7 @@ def create_booking(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    existing = db.scalar(
-        select(Booking).where(Booking.user_id == user.id, Booking.idempotency_key == data.idempotency_key)
-    )
+    existing = _find_idempotent_booking(db, user.id, data.idempotency_key)
     if existing:
         return existing
 
@@ -168,6 +174,9 @@ def create_booking(
         tour = db.execute(select(Tour).where(Tour.id == data.tour_id).with_for_update()).scalar_one_or_none()
         if tour is None:
             raise HTTPException(404, "Tour not found")
+        existing = _find_idempotent_booking(db, user.id, data.idempotency_key)
+        if existing:
+            return existing
         if tour.available_seats < data.seats:
             raise HTTPException(409, "Not enough seats available")
         tour.available_seats -= data.seats
@@ -178,6 +187,12 @@ def create_booking(
         )
         db.add(booking)
         db.flush()
+        db.add(BookingIdempotency(
+            user_id=user.id,
+            idempotency_key=data.idempotency_key,
+            booking_id=booking.id,
+            booking_created_at=booking.created_at,
+        ))
 
         event = make_event("booking.created", {
             "booking_id": booking.id, "user_id": user.id, "tour_id": tour.id, "seats": data.seats,
@@ -200,6 +215,12 @@ def create_booking(
         except RuntimeError:
             pass
         return booking
+    except IntegrityError:
+        db.rollback()
+        existing = _find_idempotent_booking(db, user.id, data.idempotency_key)
+        if existing:
+            return existing
+        raise
     except HTTPException:
         db.rollback()
         raise
@@ -215,7 +236,7 @@ def list_bookings(user: User = Depends(get_current_user), db: Session = Depends(
 
 @app.get("/api/bookings/{booking_id}", response_model=BookingResponse)
 def get_booking(booking_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    booking = db.get(Booking, booking_id)
+    booking = db.scalar(select(Booking).where(Booking.id == booking_id))
     if booking is None or booking.user_id != user.id:
         raise HTTPException(404, "Booking not found")
     return booking
@@ -223,12 +244,17 @@ def get_booking(booking_id: int, user: User = Depends(get_current_user), db: Ses
 
 @app.post("/api/bookings/{booking_id}/cancel", response_model=BookingResponse)
 def cancel_booking(booking_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    booking = db.get(Booking, booking_id)
+    booking = db.scalar(
+        select(Booking).where(Booking.id == booking_id).with_for_update()
+    )
     if booking is None or booking.user_id != user.id:
         raise HTTPException(404, "Booking not found")
     if booking.status == BookingStatus.CANCELLED.value:
         return booking
     try:
+        if booking.status == BookingStatus.CANCELLED.value:
+            db.rollback()
+            return booking
         tour = db.execute(select(Tour).where(Tour.id == booking.tour_id).with_for_update()).scalar_one()
         tour.available_seats += booking.seats
         booking.status = BookingStatus.CANCELLED.value
@@ -257,17 +283,27 @@ def create_payment(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    existing = db.scalar(
-        select(Payment).where(Payment.transaction_reference == data.idempotency_key)
-    )
+    existing = db.scalar(select(Payment).where(Payment.transaction_reference == data.idempotency_key))
     if existing:
+        if existing.booking.user_id != user.id or existing.booking_id != data.booking_id:
+            raise HTTPException(409, "Idempotency key has already been used for another payment")
         return existing
 
-    booking = db.get(Booking, data.booking_id)
+    booking = db.scalar(
+        select(Booking).where(Booking.id == data.booking_id).with_for_update()
+    )
     if booking is None or booking.user_id != user.id:
         raise HTTPException(404, "Booking not found")
     if booking.status == BookingStatus.CANCELLED.value:
         raise HTTPException(409, "Cancelled booking cannot be paid")
+    if booking.status == BookingStatus.CONFIRMED.value:
+        raise HTTPException(409, "Booking has already been paid")
+    existing = db.scalar(select(Payment).where(Payment.transaction_reference == data.idempotency_key))
+    if existing:
+        if existing.booking.user_id != user.id or existing.booking_id != data.booking_id:
+            raise HTTPException(409, "Idempotency key has already been used for another payment")
+        db.rollback()
+        return existing
 
     status_value = PaymentStatus.COMPLETED.value if data.simulate_success else PaymentStatus.FAILED.value
     payment = Payment(
@@ -289,8 +325,15 @@ def create_payment(
     event["payload"]["payment_id"] = payment.id
     db.add(Outbox(event_id=event["event_id"], event_type=event_type,
                   routing_key=event_type, payload=json.dumps(event)))
-    db.commit()
-    db.refresh(payment)
+    try:
+        db.commit()
+        db.refresh(payment)
+    except IntegrityError:
+        db.rollback()
+        existing = db.scalar(select(Payment).where(Payment.transaction_reference == data.idempotency_key))
+        if existing and existing.booking.user_id == user.id and existing.booking_id == data.booking_id:
+            return existing
+        raise
     try:
         publish_event(event)
     except RuntimeError:

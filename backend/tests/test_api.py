@@ -9,9 +9,6 @@ os.environ.setdefault("DATABASE_URL", "sqlite+pysqlite:///:memory:")
 
 from app.database import Base, get_db
 from app.main import app
-import app.database as database
-
-
 engine = create_engine(
     "sqlite+pysqlite:///:memory:",
     connect_args={"check_same_thread": False},
@@ -24,19 +21,12 @@ def set_sqlite_now(dbapi_connection, _):
 TestingSessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
 
 
-@pytest.fixture()
-def db():
-    Base.metadata.create_all(bind=engine)
-    session = TestingSessionLocal()
-    yield session
-    session.close()
-    Base.metadata.drop_all(bind=engine)
-
-
 @pytest.fixture(autouse=True)
 def create_tables():
     Base.metadata.create_all(bind=engine)
+    app.dependency_overrides[get_db] = override_db
     yield
+    app.dependency_overrides.pop(get_db, None)
     Base.metadata.drop_all(bind=engine)
 
 
@@ -48,7 +38,6 @@ def override_db():
         db.close()
 
 
-app.dependency_overrides[get_db] = override_db
 client = TestClient(app)
 
 

@@ -17,11 +17,13 @@ def publish_event(event: dict) -> None:
             connection = pika.BlockingConnection(pika.URLParameters(settings.rabbitmq_url))
             channel = connection.channel()
             channel.exchange_declare(exchange="qazaqtrip.events", exchange_type="topic", durable=True)
+            channel.confirm_delivery()
             channel.basic_publish(
                 exchange="qazaqtrip.events",
                 routing_key=event["event_type"],
                 body=json.dumps(event, default=str),
                 properties=pika.BasicProperties(delivery_mode=2, content_type="application/json"),
+                mandatory=True,
             )
             logger.info("Published event %s (%s)", event["event_id"], event["event_type"])
             return

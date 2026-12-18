@@ -1,4 +1,4 @@
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from enum import Enum
 from sqlalchemy import (
@@ -80,7 +80,11 @@ class Booking(Base):
     status: Mapped[str] = mapped_column(String(32), nullable=False, default=BookingStatus.PENDING.value)
     idempotency_key: Mapped[str] = mapped_column(String(255), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"), nullable=False)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"), onupdate=datetime.utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=text("now()"),
+        onupdate=lambda: datetime.now(timezone.utc),
+    )
     user: Mapped["User"] = relationship(back_populates="bookings")
     tour: Mapped["Tour"] = relationship(back_populates="bookings")
     payments: Mapped[list["Payment"]] = relationship(back_populates="booking")
@@ -88,6 +92,22 @@ class Booking(Base):
         UniqueConstraint("user_id", "idempotency_key", "created_at", name="uq_booking_user_idempotency"),
         CheckConstraint("seats > 0", name="ck_bookings_seats_positive"),
         CheckConstraint("total_price >= 0", name="ck_bookings_total_price"),
+    )
+
+
+class BookingIdempotency(Base):
+    __tablename__ = "booking_idempotency"
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    idempotency_key: Mapped[str] = mapped_column(String(255), primary_key=True)
+    booking_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    booking_created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["booking_id", "booking_created_at"],
+            ["bookings.id", "bookings.created_at"],
+            ondelete="CASCADE",
+        ),
     )
 
 

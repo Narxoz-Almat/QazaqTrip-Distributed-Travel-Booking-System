@@ -1,5 +1,4 @@
 import json
-from decimal import Decimal
 import redis
 
 from app.config import settings
